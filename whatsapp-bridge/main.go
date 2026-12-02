@@ -3209,6 +3209,7 @@ func main() {
 				}
 			}
 
+	connection.isConnected = func() bool { return connection.client.Load().IsConnected() }
 		case *events.GroupInfo:
 			if v.Ephemeral != nil {
 				expiration := uint32(0)

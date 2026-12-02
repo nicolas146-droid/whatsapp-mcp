@@ -179,6 +179,82 @@ func TestKeepaliveFailureRestoresReconnectReadiness(t *testing.T) {
 		t.Fatal("keepalive recovery did not restore readiness")
 	}
 }
+// Real incident (bridge log, 01/12): the success handler took ~28 s, so Disconnected
+// arrived BEFORE the late Connected. The late Connected marked the state "connected"
+// with the socket already closed; nothing retried and the bridge stayed deaf.
+func TestLateConnectedAfterDisconnectedStillReconnects(t *testing.T) {
+	c := newConnectionManager(true)
+	var socket atomic.Bool
+	var attempts atomic.Int32
+	c.isConnected = socket.Load
+	c.disconnect = func() {}
+	c.connect = func(context.Context) error {
+		attempts.Add(1)
+		socket.Store(true)
+		c.handleEvent(&events.Connected{})
+		return nil
+	}
+	t.Cleanup(c.close)
+	c.start() // first attempt connects normally
+	waitConnection(t, c, "connected")
+
+	socket.Store(false)                   // the connection dropped...
+	c.handleEvent(&events.Disconnected{}) // ...Disconnected arrives first...
+	c.handleEvent(&events.Connected{})    // ...then the late Connected, as in the log
+	if s := c.snapshot(); s.State != "connected" || !s.Connected {
+		t.Fatalf("test setup: wanted the stale connected state, got %+v", s)
+	}
+	c.mu.Lock()
+	c.nextRetry = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if !c.retryDue() {
+		t.Fatal("stale connected state with a closed socket did not ask for a retry")
+	}
+	deadline := time.Now().Add(3 * time.Second) // the one-second ticker of the real loop must do it
+	for attempts.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if attempts.Load() < 2 {
+		t.Fatal("retry loop never reconnected")
+	}
+	if !socket.Load() {
+		t.Fatal("socket still closed after the retry")
+	}
+}
+func TestConnectedWithOpenSocketIsNotRetried(t *testing.T) {
+	c := newConnectionManager(true)
+	defer c.cancel()
+	c.isConnected = func() bool { return true }
+	c.handleEvent(&events.Connected{})
+	c.mu.Lock()
+	c.nextRetry = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if c.retryDue() {
+		t.Fatal("healthy connection was scheduled for a retry")
+	}
+	c.connect = func(context.Context) error { t.Error("reconnect ran on a healthy connection"); return nil }
+	c.disconnect = func() {}
+	c.reconnect()
+	c.wg.Wait()
+	if !c.snapshot().Connected {
+		t.Fatal("healthy connection lost its state")
+	}
+}
+func TestManualReconnectFixesStaleConnected(t *testing.T) {
+	c := newConnectionManager(true)
+	var attempts atomic.Int32
+	c.isConnected = func() bool { return false }
+	c.disconnect = func() {}
+	c.authTimeout = 10 * time.Millisecond // the stub never emits Connected
+	c.connect = func(context.Context) error { attempts.Add(1); return nil }
+	t.Cleanup(c.close)
+	c.handleEvent(&events.Connected{})
+	c.reconnect() // POST /api/connection/reconnect used to return at once here
+	c.wg.Wait()
+	if attempts.Load() != 1 {
+		t.Fatalf("manual reconnect ignored the closed socket (attempts=%d)", attempts.Load())
+	}
+}
 func TestPairSuccessStillTimesOutAndCanRetryAuthentication(t *testing.T) {
 	c, codes, attempts := pairingFixture(t)
 	c.authTimeout = 10 * time.Millisecond

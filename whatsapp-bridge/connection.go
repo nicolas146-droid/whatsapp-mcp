@@ -47,6 +47,9 @@ type connectionManager struct {
 	qrChannel      func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	preparePairing func()
 	renderQR       func(string)
+	// isConnected reports whether the websocket is really open (client.IsConnected).
+	// nil means "trust the recorded state" (unit tests that have no client).
+	isConnected func() bool
 }
 
 func newConnectionManager(paired bool) *connectionManager {
@@ -130,9 +133,31 @@ func (c *connectionManager) handleEvent(evt interface{}) {
 		}
 	}
 }
-func (c *connectionManager) reconnect() {
+// socketUp is false only when we know the socket is closed. It takes no lock
+// of the manager: the client has its own locks and fires events on other
+// goroutines that call handleEvent.
+func (c *connectionManager) socketUp() bool {
+	return c.isConnected == nil || c.isConnected()
+}
+
+// retryDue says whether the retry loop must start a new attempt. Besides the
+// recorded states "disconnected"/"error", it catches a stale "connected": a late
+// Connected event (the success handler can take tens of seconds) may arrive after
+// Disconnected and mark the state connected while the socket is already closed.
+// No event will ever correct that, so the real socket is the source of truth.
+func (c *connectionManager) retryDue() bool {
 	c.mu.Lock()
-	if c.active || c.stopped || c.status.Connected {
+	state, paired, due := c.status.State, c.status.Paired, !time.Now().Before(c.nextRetry)
+	c.mu.Unlock()
+	if !paired || !due {
+		return false
+	}
+	return state == "disconnected" || state == "error" || (state == "connected" && !c.socketUp())
+}
+func (c *connectionManager) reconnect() {
+	up := c.socketUp() // outside the lock, see socketUp
+	c.mu.Lock()
+	if c.active || c.stopped || (c.status.Connected && up) {
 		c.mu.Unlock()
 		return
 	}
@@ -258,10 +283,7 @@ func (c *connectionManager) start() {
 			case <-c.ctx.Done():
 				return
 			case <-ticker.C:
-				c.mu.Lock()
-				retry := c.status.Paired && (c.status.State == "disconnected" || c.status.State == "error") && !time.Now().Before(c.nextRetry)
-				c.mu.Unlock()
-				if retry {
+				if c.retryDue() {
 					c.reconnect()
 				}
 			}
